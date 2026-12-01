@@ -213,6 +213,19 @@ docker build -t azureattest-skr-azl \
     -f cvm-securekey-release-app/Dockerfile.azurelinux .
 ```
 
+### Unit Tests
+
+GoogleTest unit tests live in `tests/` and are built only with `-DSKR_BUILD_TESTS=ON`. They cover pure helpers and need no TPM, network or key vault.
+
+```sh
+# Linux (Docker, from repo root)
+docker build --target test -f cvm-securekey-release-app/Dockerfile .
+
+# Any platform: add -DSKR_BUILD_TESTS=ON to the cmake configure step above, then
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
+```
+
 ### Runtime Dependencies (target machine)
 
 | Distro | Packages |

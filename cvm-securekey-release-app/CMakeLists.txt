@@ -205,3 +205,12 @@ elseif(WIN32)
         endif()
     endforeach()
 endif()
+
+# ===========================================================================
+# Unit tests (GoogleTest). Off by default; enable with -DSKR_BUILD_TESTS=ON.
+# ===========================================================================
+option(SKR_BUILD_TESTS "Build AzureAttestSKR unit tests" OFF)
+if(SKR_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
+endif()
