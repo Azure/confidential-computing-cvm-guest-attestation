@@ -158,6 +158,7 @@ TEST(X509Tests, CERTGEN_TEST_NAME) {
 // root is in the trusted set and rejects chains when it is not.
 // ---------------------------------------------------------------------------
 #include "TestCertConstants.h"
+#include "TestCertValidityConstants.h"
 
 // Helper: build a WincryptX509/OsslX509 with the given test roots, load the
 // intermediate + leaf from chainId A or B, then call VerifyCertChain().
@@ -176,6 +177,59 @@ static bool verifyTestChain(
     x509->LoadIntermediateCertificate(intermediateCert);
     x509->LoadLeafCertificate(leafCert);
     return x509->VerifyCertChain(expectedSubjectSuffix);
+}
+
+TEST(X509ValidityTests, ExpiredLeafSucceeds) {
+    EXPECT_TRUE(verifyTestChain({ VALIDITY_ROOT }, VALIDITY_INTERMEDIATE,
+                               VALIDITY_EXPIRED_LEAF, TEST_SUBJECT_SUFFIX));
+}
+
+TEST(X509ValidityTests, ValidLeafSucceeds) {
+    EXPECT_TRUE(verifyTestChain({ VALIDITY_ROOT }, VALIDITY_INTERMEDIATE,
+                               VALIDITY_LEAF, TEST_SUBJECT_SUFFIX));
+}
+
+TEST(X509ValidityTests, NotYetValidLeafFails) {
+    EXPECT_FALSE(verifyTestChain({ VALIDITY_ROOT }, VALIDITY_INTERMEDIATE,
+                                VALIDITY_FUTURE_LEAF, TEST_SUBJECT_SUFFIX));
+}
+
+TEST(X509ValidityTests, ExpiredIntermediateFails) {
+    EXPECT_FALSE(verifyTestChain({ VALIDITY_ROOT }, VALIDITY_EXPIRED_INTERMEDIATE,
+                                VALIDITY_EXPIRED_LEAF, TEST_SUBJECT_SUFFIX));
+}
+
+TEST(X509ValidityTests, ExpiredRootFails) {
+    EXPECT_FALSE(verifyTestChain({ VALIDITY_EXPIRED_ROOT }, VALIDITY_INTERMEDIATE,
+                                VALIDITY_EXPIRED_LEAF, TEST_SUBJECT_SUFFIX));
+}
+
+TEST(X509ValidityTests, NotYetValidIntermediateFails) {
+    EXPECT_FALSE(verifyTestChain({ VALIDITY_ROOT }, VALIDITY_FUTURE_INTERMEDIATE,
+                                VALIDITY_EXPIRED_LEAF, TEST_SUBJECT_SUFFIX));
+}
+
+TEST(X509ValidityTests, NotYetValidRootFails) {
+    EXPECT_FALSE(verifyTestChain({ VALIDITY_FUTURE_ROOT }, VALIDITY_INTERMEDIATE,
+                                VALIDITY_EXPIRED_LEAF, TEST_SUBJECT_SUFFIX));
+}
+
+TEST(X509ValidityTests, ExpiredLeafWithUntrustedRootFails) {
+    EXPECT_FALSE(verifyTestChain({ TEST_ROOT_B }, VALIDITY_INTERMEDIATE,
+                                VALIDITY_EXPIRED_LEAF, TEST_SUBJECT_SUFFIX));
+}
+
+TEST(X509ValidityTests, ExpiredLeafWithWrongSubjectFails) {
+    EXPECT_FALSE(verifyTestChain({ VALIDITY_ROOT }, VALIDITY_INTERMEDIATE,
+                                VALIDITY_EXPIRED_LEAF, ".wrong-suffix.net"));
+}
+
+TEST(X509ValidityTests, ExpiredLeafWithInvalidCertificateSignatureFails) {
+    auto leaf = encoders::base64_decode(VALIDITY_EXPIRED_LEAF);
+    leaf.back() ^= 1;
+    auto encodedLeaf = encoders::base64_encode(leaf);
+    EXPECT_FALSE(verifyTestChain({ VALIDITY_ROOT }, VALIDITY_INTERMEDIATE,
+                                encodedLeaf.c_str(), TEST_SUBJECT_SUFFIX));
 }
 
 // --- Chain A rooted at TestRootA, trusted with RootA only → should PASS ---

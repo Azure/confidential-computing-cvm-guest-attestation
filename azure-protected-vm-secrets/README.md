@@ -48,6 +48,8 @@ Payload
 
 The JWT will be signed with the signature in the JWS signature field. The Leaf certificate in X509 form is present in the “x5c” field of the header, and the Root Certificate and Intermediate Certificate will be embedded in the client.
 
+Certificate-chain validation on Windows and Linux ignores leaf certificate expiry only. Not-yet-valid leaf certificates and expired or not-yet-valid intermediate/root certificates are still rejected. Trusted-root, subject-suffix, certificate-signature, and JWT-signature validation remain required.
+
 TODO:
 
 - Add protocol version like `"version": "1" // Protocol version`

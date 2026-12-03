@@ -451,6 +451,14 @@ bool OsslX509::VerifyCertChain(const std::string& expectedSubjectSuffix)
     }
 
     X509_STORE_CTX_set_flags(ctx.get(), X509_V_FLAG_CHECK_SS_SIGNATURE);
+    X509_STORE_CTX_set_verify_cb(ctx.get(), [](int ok, X509_STORE_CTX* ctx) {
+        if (!ok && X509_STORE_CTX_get_error(ctx) == X509_V_ERR_CERT_HAS_EXPIRED &&
+            X509_STORE_CTX_get_error_depth(ctx) == 0) {
+            LIBSECRETS_LOG(LogLevel::Warning, "Leaf certificate expiry ignored", "");
+            return 1;
+        }
+        return ok;
+    });
 
     int result = X509_verify_cert(ctx.get());
     if (result == 1) {

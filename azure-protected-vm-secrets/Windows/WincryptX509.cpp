@@ -734,7 +734,22 @@ bool WincryptX509::VerifyCertChain(const std::string& expectedSubjectSuffix)
     CERT_CHAIN_POLICY_STATUS policyStatus = { sizeof(policyStatus) };
     
  
-    policyPara.dwFlags = CERT_CHAIN_POLICY_ALLOW_UNKNOWN_CA_FLAG;
+    // Ignore expiry only for the leaf; the policy flag alone skips all validity checks.
+    for (DWORD i = 0; i < this->chainContext->cChain; ++i) {
+        auto chain = this->chainContext->rgpChain[i];
+        for (DWORD j = 0; j < chain->cElement; ++j) {
+            auto validity = CertVerifyTimeValidity(nullptr, chain->rgpElement[j]->pCertContext->pCertInfo);
+            if (validity != 0 && (i != 0 || j != 0 || validity < 0)) {
+                LIBSECRETS_LOG(LogLevel::Error, "Certificate validity check failed",
+                              "Chain %lu, element %lu, validity %ld", i, j, validity);
+                return false;
+            }
+            if (validity > 0) {
+                LIBSECRETS_LOG(LogLevel::Warning, "Leaf certificate expiry ignored", "");
+            }
+        }
+    }
+    policyPara.dwFlags = CERT_CHAIN_POLICY_ALLOW_UNKNOWN_CA_FLAG | CERT_CHAIN_POLICY_IGNORE_NOT_TIME_VALID_FLAG;
 
     if (!CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_BASE, this->chainContext, &policyPara, &policyStatus)) {
         throw WinCryptError("CertVerifyCertificateChainPolicy failed.", GetLastError(),
