@@ -12,8 +12,8 @@
 class WincryptX509: public BaseX509<PCCERT_CONTEXT>
 {
 public:
-    WincryptX509(const char *rootCert = ROOTCERT);
-    WincryptX509(const std::vector<const char*>& rootCerts);
+    WincryptX509(const char *rootCert);
+    WincryptX509(const std::vector<const char*>& rootCerts = GetTrustedRoots());
     ~WincryptX509();
     PCCERT_CONTEXT LoadCertificate(const std::vector<unsigned char>& cert);
     void LoadLeafCertificate(const char* cert);

@@ -11,7 +11,7 @@
 # Source: to explain non-standard situations).
 
 Name:           azure-protected-vm-secrets
-Version:        1.0.9
+Version:        1.0.10
 Release:        %autorelease
 Summary:        Decrypts host-protected secrets in Azure Confidential VMs
 
