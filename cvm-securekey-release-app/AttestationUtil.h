@@ -45,6 +45,7 @@ constexpr int EXIT_AUTH_FAIL    = 3; // IMDS / AAD token acquisition failed
 constexpr int EXIT_SKR_FAIL     = 4; // AKV/MHSM SKR HTTP error (policy, 403, key not found)
 constexpr int EXIT_CRYPTO_FAIL  = 5; // OpenSSL error (decrypt, parse, unwrap)
 constexpr int EXIT_NETWORK_FAIL = 6; // curl/WinHTTP transport failure
+constexpr int EXIT_PARTIAL_FAIL = 7; // -S batch: at least one key failed (per-key errors in the JSON)
 
 /// Exception that carries a structured exit code + human-readable message.
 /// Thrown instead of calling exit()/abort() so main() can return the code.
@@ -88,6 +89,13 @@ inline static void Check_HResult(std::string fileName, std::string funcName, int
                 __FILE__, __func__, __LINE__, _skr_msg.c_str());                                         \
         throw skr_error((code), _skr_msg);                                                               \
     } while (0);
+
+/// Options for batched secure unwrap (one attestation, N secureunwrapkey calls).
+struct SecureUnwrapBatchOptions
+{
+    unsigned concurrency = 2; // max parallel secureunwrapkey calls; 1 = sequential, 0 = one per key
+    unsigned max_retries = 3; // retries on HTTP 429/500/502/503/504 and transport errors, with backoff
+};
 
 #define TRACE_OUT Util::trace_out
 #define OSSL_BN_TRACE_OUT Util::ossl_bn_trace_out
@@ -134,6 +142,11 @@ public:
 
     inline static std::string reduct_log(const std::string &str)
     {
+        if (str.find("Authorization: Bearer ") != std::string::npos)
+        {
+            return "[REDACTED]";
+        }
+
         std::string retStr(str);
         if (traceLevel == 1)
         {
@@ -331,6 +344,42 @@ public:
                                  const Util::AkvCredentialSource &akv_credential_source,
                                  const std::string &oaep_hash_alg = "sha256",
                                  const std::string &mgf1_hash_alg = "");
+
+    /// <summary>
+    /// Securely unwrap a key in Managed HSM and decrypt the result with the
+    /// TPM-bound transport key represented in the MAA token.
+    /// </summary>
+    /// <param name="attestation_url">Attestation service URL.</param>
+    /// <param name="nonce">Unique nonce per attestation request.</param>
+    /// <param name="wrapped_key_base64url">Base64url-encoded wrapped key.</param>
+    /// <param name="key_enc_key">Managed HSM wrapping-key URL.</param>
+    /// <param name="algorithm">Managed HSM secure unwrap algorithm.</param>
+    /// <param name="akv_credential_source">Credential source for Managed HSM.</param>
+    /// <returns>Unwrapped bytes decrypted inside the attested VM.</returns>
+    static std::vector<BYTE> SecureUnwrapKey(
+        const std::string &attestation_url,
+        const std::string &nonce,
+        const std::string &wrapped_key_base64url,
+        const std::string &key_enc_key,
+        const std::string &algorithm,
+        const Util::AkvCredentialSource &akv_credential_source);
+
+    /// <summary>
+    /// Securely unwrap a batch of keys: one MAA attestation and one access token,
+    /// then one secureunwrapkey call per key across a bounded worker pool.
+    /// </summary>
+    /// <param name="batch_json">{"keys":[{"id":"label","wrapped":"base64url","sha256":"optional hex"},...]}</param>
+    /// <param name="failed_keys">Optional; receives the number of keys that failed.</param>
+    /// <returns>{"results":[{"id":"label","unwrapped":"base64url"} or {"id":"label","error":"msg"},...]}</returns>
+    static std::string SecureUnwrapKeyBatch(
+        const std::string &attestation_url,
+        const std::string &nonce,
+        const std::string &batch_json,
+        const std::string &key_enc_key_url,
+        const std::string &algorithm,
+        const Util::AkvCredentialSource &akv_credential_source,
+        const SecureUnwrapBatchOptions &options,
+        size_t *failed_keys = nullptr);
 
     /// <summary>
     /// Batch-unwrap multiple wrapped keys in a single SKR call.
