@@ -282,6 +282,7 @@ The application returns structured exit codes for programmatic callers:
 | 4 | `EXIT_SKR_FAIL` | AKV/MHSM SKR HTTP error (policy, 403, key not found) |
 | 5 | `EXIT_CRYPTO_FAIL` | OpenSSL error (decrypt, parse, unwrap) |
 | 6 | `EXIT_NETWORK_FAIL` | curl/WinHTTP transport failure |
+| 7 | `EXIT_PARTIAL_FAIL` | `-S` batch: at least one key failed; the JSON on stdout has every key's result |
 
 ### Cross-Distro SSL CA Bundle Fix
 
@@ -301,6 +302,113 @@ sudo ./AzureAttestSKR -a <url> -k <kek> -c imds -s <wrapped> -u 2>/dev/null | my
   ```sh
   sudo ./AzureAttestSKR -a "https://sharedweu.weu.attest.azure.net" -k "https://mykv.vault.azure.net/keys/mykey/version_GUID" -c "sp" -s "<copy_base64_from_previous_run>" -u
   ```
+
+### Managed HSM Secure Key Unwrap
+
+The `-U` operation uses the Managed HSM `secureunwrapkey` API to unwrap a
+key with a non-exportable HSM key and release the result only to the attested
+VM represented by the MAA token. The returned transport ciphertext is
+decrypted by the VM's TPM-bound ephemeral private key.
+
+The Managed HSM key must:
+
+- be non-exportable;
+- have the `secureUnwrapKey` operation;
+- have a release policy that accepts the target VM's MAA claims.
+
+The caller must have Managed HSM data-plane permission to unwrap with the key.
+The input to `-s` is the base64url value returned by a prior wrap operation.
+
+```sh
+sudo ./AzureAttestSKR \
+  -a "https://sharedeus2.eus2.attest.azure.net" \
+  -k "https://myhsm.managedhsm.azure.net/keys/my-oct-key/version_GUID" \
+  -c imds \
+  -s "<base64url-wrapped-key>" \
+  -U \
+  -A A256KWPAD
+```
+
+`-A` defaults to `RSA-OAEP-256` (RSA-HSM key); use `-A A256KWPAD` with an `oct-HSM`
+key, as above. The command writes the exact unwrapped bytes to
+stdout without adding a newline, so it can be piped directly to a consumer:
+
+```sh
+sudo ./AzureAttestSKR ... -U -A A256KWPAD 2>/dev/null | my-consumer
+```
+
+Secure unwrap requires Managed HSM API version `2026-07-01-preview`. It is a
+separate flow from `-u`: the existing `-u` operation first releases an
+exportable RSA key and then performs RSA-OAEP decryption locally.
+
+#### Batch Secure Unwrap (`-S`)
+
+`secureunwrapkey` accepts one wrapped value per call. `-S` unwraps a whole
+batch (for example every disk of a CVM) in one invocation:
+
+1. The access token is fetched, and the first worker's HTTPS connection
+   opened, in parallel with one MAA attestation.
+2. The attestation runs on the same attestation client that later decrypts.
+   With `SetEphemeralKeyReuse(true)` the library keeps the TPM ephemeral key
+   it certified for MAA loaded instead of flushing it.
+3. One `secureunwrapkey` call per key, spread across a small worker pool.
+   Each worker keeps its HTTPS connection alive between calls. HTTP 429, 500,
+   502, 503 and 504 responses and transport errors are retried with
+   exponential backoff (see Retries below).
+4. As results arrive, they are decrypted together with
+   `AttestationClient::DecryptBatch()`, which reuses the retained key and one
+   PCR policy session (2 TPM commands per key).
+
+The library's per-call `Decrypt()` creates a new ephemeral key
+(`TPM2_CreatePrimary`, ~180 ms on a vTPM) and policy session every time
+(~205 ms per key). With `DecryptBatch()` a key costs ~24 ms of TPM time.
+The app detects these APIs at compile time
+(`ATTESTATION_CLIENT_HAS_DECRYPT_BATCH`) and, before using them, checks that
+the library loaded at run time exports `AttestationClientHasDecryptBatch`, so
+an older `libazguestattestation.so.1` or `AttestationClientLib.dll` is safe.
+With a library that does not have them, or with `-K`, each key is decrypted
+with `Decrypt()`. To build against the library from this repo's source, use
+`Dockerfile.attestlib-src`:
+
+```sh
+docker build -f cvm-securekey-release-app/Dockerfile.attestlib-src --output out .
+```
+
+Like `-U`, this works with Managed HSM keys only and uses API version
+`2026-07-01-preview`.
+
+```sh
+sudo ./AzureAttestSKR -a <maa-url> -k <managed-hsm-key-url> -c imds -A RSA-OAEP-256 \
+  -S batch.json
+```
+
+The input is a JSON file path, `-` for stdin, or inline JSON:
+`{"keys":[{"id":"disk00","wrapped":"<base64url>","sha256":"<optional hex>"}, ...]}`.
+If `sha256` is present, the unwrapped bytes are checked against it.
+Output: `{"results":[{"id":"disk00","unwrapped":"<base64url>"} | {"id":"...","error":"..."}]}`.
+A failure for one key is reported in its entry and does not stop the others. If any key fails, the exit code is 7 (`EXIT_PARTIAL_FAIL`), so callers can't mistake a partial batch for success.
+
+| Flag | Meaning |
+|---|---|
+| `-j <n>` | Max parallel `secureunwrapkey` calls (default 2; `1` = sequential; `0` = one per key; capped at 64) |
+| `-R <n>` | Max retries on HTTP 429/500/502/503/504 and transport errors (default 3) |
+| `-K` | Do not reuse the TPM key; decrypt each key with `Decrypt()` |
+
+Each `secureunwrapkey` request has a 10 s connect timeout and a 30 s request timeout
+(curl `CURLOPT_CONNECTTIMEOUT`/`CURLOPT_TIMEOUT` on Linux; on Windows, WinHTTP name resolution and
+connect get 10 s and each send, receive and the wait for response headers get 30 s, since WinHTTP has
+no single total timeout). These timeouts apply to `-S` only.
+
+Retries: HTTP 429, 500, 502, 503 and 504 and transport errors (connection reset or refused, unexpected
+EOF, timeout, e.g. WinHTTP 12002/12029/12030) are retried on a new connection, up to `-R` times per key.
+Each wait is exponential backoff from 250 ms with 50–100 % jitter, at least the server's `Retry-After`
+(delta-seconds), and at most 30 s. No retry starts once a key has used 60 s, so one key takes at most
+about 60 s plus one request timeout. Other HTTP errors (400, 401, 403, 404, ...) are not retried.
+A key that still fails is reported in its entry, and the process exits 7.
+
+On Linux, `-S` ignores `SIGPIPE` before starting network work, so a connection
+reset is handled as a transport error instead of terminating the process before
+it can retry. The other modes keep their existing signal handling.
 
 ## Debugging
 

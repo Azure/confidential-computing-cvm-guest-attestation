@@ -25,6 +25,11 @@
 #include "AttestationUtil.h"
 #include "Constants.h"
 
+#ifdef _WIN32
+#include <fcntl.h> // _O_BINARY
+#include <io.h>    // _setmode, _fileno
+#endif
+
 #ifdef PLATFORM_UNIX
 #include <unistd.h> // getopt, optarg, optind, symlink
 #include <sys/stat.h>
@@ -131,6 +136,18 @@ void usage(char *programName)
     printf("\tRelease RSA key and unwrap symmetric key:\n");
     printf("\t\t%s -a <attestation-endpoint> -n <optional-nonce> -k KEYURL -c (imds|sp) -s base64(wrappedSymKey) -u [-H oaep_hash] [-G mgf1_hash]\n", programName);
     printf("\n");
+    printf("\tSecurely unwrap with a non-exportable Managed HSM key into this attested VM:\n");
+    printf("\t\t%s -a <attestation-endpoint> -n <optional-nonce> -k KEYURL -c (imds|sp) -s base64url(wrappedKey) -U [-A algorithm]\n", programName);
+    printf("\t\t-A <algorithm>  Secure unwrap algorithm (default: RSA-OAEP-256; A256KWPAD for oct-HSM keys)\n");
+    printf("\n");
+    printf("\tSecurely unwrap a batch with a Managed HSM key (one attestation, one secureunwrapkey call per key):\n");
+    printf("\t\t%s -a <attestation-endpoint> -n <optional-nonce> -k KEYURL -c (imds|sp) -S <json-file|-|inline> [-A algorithm] [-j concurrency] [-R retries] [-K]\n", programName);
+    printf("\t\t-j <n>  Max parallel secureunwrapkey calls (default: 2; 1 = sequential; 0 = one per key; capped at 64)\n");
+    printf("\t\t-R <n>  Max retries on HTTP 429/500/502/503/504 and transport errors (default: 3)\n");
+    printf("\t\tInput is the batch JSON below; a key may add \"sha256\": \"<hex>\" to check the unwrapped bytes.\n");
+    printf("\t\tOutput \"unwrapped\" is base64url. A failed key gets \"error\" instead, and the exit code is 7.\n");
+    printf("\t\t-K      Do not reuse the TPM key; decrypt each key with Decrypt()\n");
+    printf("\n");
     printf("\tBatch unwrap from JSON file (one SKR, many unwraps):\n");
     printf("\t\t%s -a <attestation-endpoint> -n <optional-nonce> -k KEYURL -c (imds|sp) -B <json-file|-|inline> [-H oaep_hash] [-G mgf1_hash]\n", programName);
     printf("\n");
@@ -149,6 +166,8 @@ enum class Operation
     None,
     WrapKey,
     UnwrapKey,
+    SecureUnwrapKey,
+    SecureUnwrapBatch,
     BatchUnwrap,
     ReleaseKey,
     Undefined
@@ -162,7 +181,7 @@ void set_tracing(void)
     {
         if(strcmp(skr_trace_flag, "1") ==0 || strcmp(skr_trace_flag, "2") ==0)
         {
-            std::cout<< "Tracing is enabled" <<std::endl;
+            std::cerr<< "Tracing is enabled" <<std::endl;
             Util::set_trace(true);
             Util::set_trace_level(atoi(skr_trace_flag));
         }
@@ -171,6 +190,52 @@ void set_tracing(void)
             std::cerr<<"Invalid value for SKR_TRACE_ON!"<<std::endl;
             exit(-1);
         }
+    }
+}
+
+// Read batch JSON: from file, stdin ("-"), or inline JSON string.
+static bool read_batch_input(const std::string &batch_input, std::string &batch_json)
+{
+    if (batch_input == "-")
+    {
+        std::ostringstream ss;
+        ss << std::cin.rdbuf();
+        batch_json = ss.str();
+        return true;
+    }
+    if (!batch_input.empty() && batch_input[0] == '{')
+    {
+        batch_json = batch_input; // inline JSON on command line
+        return true;
+    }
+    std::ifstream ifs(batch_input);
+    if (!ifs.is_open())
+    {
+        std::cerr << "Failed to open batch JSON file: " << batch_input << std::endl;
+        return false;
+    }
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    batch_json = ss.str();
+    return true;
+}
+
+static bool parse_unsigned(const char *value, unsigned &out)
+{
+    try
+    {
+        size_t pos = 0;
+        unsigned long parsed = std::stoul(value, &pos);
+        if (pos != strlen(value) || parsed > 100000)
+        {
+            return false;
+        }
+        out = static_cast<unsigned>(parsed);
+        return true;
+    }
+    catch (const std::exception &)
+    {
+        return false;
     }
 }
 
@@ -187,12 +252,14 @@ int main(int argc, char *argv[])
     std::string key_enc_key_url;
     std::string oaep_hash = "sha256"; // default OAEP hash
     std::string mgf1_hash;            // empty = same as oaep_hash
-    std::string batch_input;           // -B: JSON file path, "-" for stdin, or inline JSON
+    std::string secure_unwrap_algorithm = "RSA-OAEP-256";
+    std::string batch_input;           // -B/-S: JSON file path, "-" for stdin, or inline JSON
+    SecureUnwrapBatchOptions secure_batch_options;
     Operation op = Operation::None;
     Util::AkvCredentialSource akv_credential_source = Util::AkvCredentialSource::Imds;
 
     int opt;
-    while ((opt = getopt(argc, argv, "a:n:k:c:s:uwrB:H:G:")) != -1)
+    while ((opt = getopt(argc, argv, "a:n:k:c:s:uUwrB:H:G:A:S:j:R:K")) != -1)
     {
         switch (opt)
         {
@@ -223,6 +290,10 @@ int main(int argc, char *argv[])
             op = Operation::UnwrapKey;
             TRACE_OUT("op: %d", static_cast<int>(op));
             break;
+        case 'U':
+            op = Operation::SecureUnwrapKey;
+            TRACE_OUT("op: %d", static_cast<int>(op));
+            break;
         case 'w':
             op = Operation::WrapKey;
             TRACE_OUT("op: %d", static_cast<int>(op));
@@ -247,6 +318,33 @@ int main(int argc, char *argv[])
         case 'G':
             mgf1_hash.assign(optarg);
             TRACE_OUT("mgf1_hash: %s", mgf1_hash.c_str());
+            break;
+        case 'A':
+            secure_unwrap_algorithm.assign(optarg);
+            TRACE_OUT("secure_unwrap_algorithm: %s", secure_unwrap_algorithm.c_str());
+            break;
+        case 'S':
+            batch_input.assign(optarg);
+            op = Operation::SecureUnwrapBatch;
+            TRACE_OUT("op: SecureUnwrapBatch, input: %s", batch_input.c_str());
+            break;
+        case 'j':
+        case 'R':
+        {
+            unsigned value = 0;
+            if (!parse_unsigned(optarg, value))
+            {
+                std::cerr << "Invalid numeric value for -" << static_cast<char>(opt) << ": " << optarg << std::endl;
+                return EXIT_USAGE;
+            }
+            if (opt == 'j')
+                secure_batch_options.concurrency = value;
+            else
+                secure_batch_options.max_retries = value;
+            break;
+        }
+        case 'K':
+            secure_batch_options.reuse_tpm_key = false;
             break;
         case ':':
             std::cerr << "Option needs a value" << std::endl;
@@ -273,36 +371,53 @@ int main(int argc, char *argv[])
                                     oaep_hash, mgf1_hash);
             std::cout << result << std::endl;
             break;
+        case Operation::SecureUnwrapKey:
+        {
+            std::vector<BYTE> unwrapped = Util::SecureUnwrapKey(
+                attestation_url, nonce, sym_key, key_enc_key_url,
+                secure_unwrap_algorithm, akv_credential_source);
+#ifdef _WIN32
+            // Raw key bytes: stop the text-mode stdout from turning 0x0A into 0x0D 0x0A.
+            std::cout.flush();
+            _setmode(_fileno(stdout), _O_BINARY);
+#endif
+            std::cout.write(reinterpret_cast<const char *>(unwrapped.data()),
+                            static_cast<std::streamsize>(unwrapped.size()));
+            std::cout.flush();
+            OPENSSL_cleanse(unwrapped.data(), unwrapped.size());
+            break;
+        }
         case Operation::BatchUnwrap:
         {
-            // Read batch JSON: from file, stdin ("-"), or inline JSON string
             std::string batch_json;
-            if (batch_input == "-")
+            if (!read_batch_input(batch_input, batch_json))
             {
-                std::ostringstream ss;
-                ss << std::cin.rdbuf();
-                batch_json = ss.str();
-            }
-            else if (!batch_input.empty() && batch_input[0] == '{')
-            {
-                batch_json = batch_input; // inline JSON on command line
-            }
-            else
-            {
-                std::ifstream ifs(batch_input);
-                if (!ifs.is_open())
-                {
-                    std::cerr << "Failed to open batch JSON file: " << batch_input << std::endl;
-                    return EXIT_FAILURE;
-                }
-                std::ostringstream ss;
-                ss << ifs.rdbuf();
-                batch_json = ss.str();
+                return EXIT_FAILURE;
             }
             result = Util::UnwrapKeyBatch(attestation_url, nonce, batch_json,
                                           key_enc_key_url, akv_credential_source,
                                           oaep_hash, mgf1_hash);
             std::cout << result << std::endl;
+            break;
+        }
+        case Operation::SecureUnwrapBatch:
+        {
+            std::string batch_json;
+            size_t failed_keys = 0;
+            if (!read_batch_input(batch_input, batch_json))
+            {
+                return EXIT_FAILURE;
+            }
+            result = Util::SecureUnwrapKeyBatch(attestation_url, nonce, batch_json,
+                                                key_enc_key_url, secure_unwrap_algorithm,
+                                                akv_credential_source, secure_batch_options, &failed_keys);
+            std::cout << result << std::endl;
+            OPENSSL_cleanse(&result[0], result.size());
+            if (failed_keys > 0)
+            {
+                std::cerr << "Secure unwrap batch: " << failed_keys << " key(s) failed" << std::endl;
+                retVal = EXIT_PARTIAL_FAIL;
+            }
             break;
         }
         case Operation::ReleaseKey:
