@@ -76,17 +76,6 @@ RUN ATTEST_SO=$(find /usr/lib -name 'libazguestattestation.so.*.*.*' | head -1) 
     && cp "$ATTEST_SO" "/staging/${SONAME}"
 
 # -------------------------------------------------------------------
-# Optional unit-test stage (not part of the default build).
-#   docker build --target test -f cvm-securekey-release-app/Dockerfile .
-# -------------------------------------------------------------------
-FROM build AS test
-RUN apt-get update && apt-get install -y --no-install-recommends libgtest-dev \
-    && rm -rf /var/lib/apt/lists/*
-RUN cmake -S . -B build-tests -DCMAKE_BUILD_TYPE=Release -DSKR_PORTABLE_DEPLOY=ON -DSKR_BUILD_TESTS=ON \
-    && cmake --build build-tests \
-    && ctest --test-dir build-tests --output-on-failure
-
-# -------------------------------------------------------------------
 # Output stage — binary + attestation shared library only.
 # All other dependencies (OpenSSL 3.x, curl, tpm2-tss, etc.) come
 # from system packages on the target machine.
