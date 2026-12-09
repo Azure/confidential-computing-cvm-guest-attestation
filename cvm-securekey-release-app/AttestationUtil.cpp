@@ -1308,19 +1308,30 @@ int rsa_encrypt(EVP_PKEY *pkey, const PBYTE msg, size_t msglen, PBYTE *enc, size
     return ret;
 }
 
-/// @brief RSA-OAEP decrypt with caller-specified hash algorithms.
+static void validate_rsa_oaep_digest(const EVP_MD *md, const char *role)
+{
+    if (md && (EVP_MD_is_a(md, "SHA256") ||
+               EVP_MD_is_a(md, "SHA384") ||
+               EVP_MD_is_a(md, "SHA512")))
+        return;
+
+    throw std::runtime_error(std::string(role) + " digest must be SHA-256, SHA-384, or SHA-512");
+}
+
+/// @brief RSA-OAEP decrypt with caller-specified SHA-256, SHA-384, or SHA-512 digests.
 /// @param oaep_md  OAEP hash (e.g. EVP_sha256()).  Must not be NULL.
 /// @param mgf1_md  MGF1 hash.  If NULL, defaults to oaep_md.
 int rsa_decrypt(EVP_PKEY *pkey, const PBYTE msg, size_t msglen, PBYTE *dec, size_t *declen,
                 const EVP_MD *oaep_md, const EVP_MD *mgf1_md)
 {
     TRACE_OUT("Entering rsa_decrypt()");
-    TRACE_OUT("  OAEP hash: %s, MGF1 hash: %s",
-              EVP_MD_get0_name(oaep_md),
-              mgf1_md ? EVP_MD_get0_name(mgf1_md) : EVP_MD_get0_name(oaep_md));
-
+    validate_rsa_oaep_digest(oaep_md, "OAEP");
     if (mgf1_md == nullptr)
         mgf1_md = oaep_md;
+    validate_rsa_oaep_digest(mgf1_md, "MGF1");
+
+    TRACE_OUT("  OAEP hash: %s, MGF1 hash: %s",
+              EVP_MD_get0_name(oaep_md), EVP_MD_get0_name(mgf1_md));
 
     int ret = -1;
     EVP_PKEY_CTX *ctx = NULL;
@@ -1372,13 +1383,16 @@ int rsa_decrypt(EVP_PKEY *pkey, const PBYTE msg, size_t msglen, PBYTE *dec, size
 }
 
 /// @brief RSA-OAEP decrypt (exception-safe variant for batch operations).
+/// Only SHA-256, SHA-384, and SHA-512 are accepted for either hash.
 /// Throws std::runtime_error on failure instead of calling abort().
 static void rsa_decrypt_safe(EVP_PKEY *pkey, const PBYTE msg, size_t msglen,
                              PBYTE *dec, size_t *declen,
                              const EVP_MD *oaep_md, const EVP_MD *mgf1_md)
 {
+    validate_rsa_oaep_digest(oaep_md, "OAEP");
     if (mgf1_md == nullptr)
         mgf1_md = oaep_md;
+    validate_rsa_oaep_digest(mgf1_md, "MGF1");
 
     EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new(pkey, NULL);
     if (!ctx)
