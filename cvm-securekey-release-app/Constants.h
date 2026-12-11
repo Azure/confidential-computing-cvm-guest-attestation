@@ -7,10 +7,15 @@
 #pragma once
 
 #include <string>
+#include <array>
 
 class Constants
 {
 public:
+    static inline const std::array<std::string, 3> AKV_URL_SUFFIXES{
+        "vault.azure.net", "vault.azure.cn", "vault.usgovcloudapi.net"};
+    static inline const std::array<std::string, 3> MHSM_URL_SUFFIXES{
+        "managedhsm.azure.net", "managedhsm.azure.cn", "managedhsm.usgovcloudapi.net"};
     // Default attestation url
     static inline const std::string DEFAULT_ATTESTATION_URL{"https://sharedweu.weu.attest.azure.net/"};
 
@@ -30,7 +35,7 @@ public:
     static inline const std::string IMDS_TOKEN_URL{"http://169.254.169.254/metadata/identity/oauth2/token"};
 
     // IMDS api version
-    static inline const std::string IMDS_API_VERSION = "2018-02-01";
+    static inline const std::string IMDS_API_VERSION = "2021-12-13";
 
     // Default Nonce
     static inline const std::string NONCE = "ADE0101";

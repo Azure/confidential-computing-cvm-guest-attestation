@@ -21,7 +21,6 @@
 #include <thread>
 #include <boost/algorithm/string.hpp>
 #include <nlohmann/json.hpp>
-#include <AttestationClient.h>
 #include "AttestationUtil.h"
 #include "Constants.h"
 
@@ -122,6 +121,10 @@ static int getopt(int argc, char *const argv[], const char *optstring)
 void usage(char *programName)
 {
     printf("Usage: \n");
+    printf("\tAttestation only (obtain MAA token):\n");
+    printf("\t\t%s -a <attestation-endpoint> [-n nonce]\n", programName);
+    printf("\t\tPrints the MAA JWT to stdout; no -k or operation flag is needed.\n");
+    printf("\n");
     printf("\tRelease RSA or EC key:\n");
     printf("\t\t%s -a <attestation-endpoint> -n <optional-nonce> -k KeyURL -c (imds|sp) -r \n", programName);
     printf("\n");
@@ -142,6 +145,19 @@ void usage(char *programName)
     printf("\tHash algorithm options (for -u/-B unwrap only):\n");
     printf("\t\t-H <hash>  OAEP hash algorithm: sha256, sha384, sha512 (default: sha256)\n");
     printf("\t\t-G <hash>  MGF1 hash algorithm: sha256, sha384, sha512 (default: same as -H)\n");
+    printf("\n\t-a <attestation-endpoint> selects the MAA endpoint; used alone, obtains only the MAA token.\n");
+    printf("\t-t is an alias for -r (perform SKR).\n");
+    printf("\t-m <ARM-resource-id|client_id=GUID|object_id=GUID> selects a managed identity.\n");
+    printf("\t-p <RSA-OAEP|RSA1.5> selects symmetric-key wrapping padding (default RSA-OAEP/SHA-256).\n");
+    printf("\tSKR_AUTH_TOKEN supplies a bearer token instead of IMDS/service-principal authentication.\n");
+#ifdef _WIN32
+    printf("\tWindows only (undocumented FVE API; administrator required for disk operations):\n");
+    printf("\t-P -v <volume> -k <key-url> -N <numerical-password>: add ADE public-key protector\n");
+    printf("\t-o -v <volume>: unlock using ADE protector metadata\n");
+    printf("\t-u -v <volume>: unwrap numerical password from ADE protector metadata\n");
+    printf("\t-e -i <identifier> -k <key-url>: import released RSA key into TPM\n");
+    printf("\t-M: explicitly send no client certificate to optional-mTLS SKR endpoints\n");
+#endif
 }
 
 enum class Operation
@@ -151,6 +167,9 @@ enum class Operation
     UnwrapKey,
     BatchUnwrap,
     ReleaseKey,
+    AddPublicProtector,
+    UnlockVolume,
+    EscrowKey,
     Undefined
 };
 
@@ -162,7 +181,7 @@ void set_tracing(void)
     {
         if(strcmp(skr_trace_flag, "1") ==0 || strcmp(skr_trace_flag, "2") ==0)
         {
-            std::cout<< "Tracing is enabled" <<std::endl;
+            std::cerr<< "Tracing is enabled" <<std::endl;
             Util::set_trace(true);
             Util::set_trace_level(atoi(skr_trace_flag));
         }
@@ -176,6 +195,14 @@ void set_tracing(void)
 
 int main(int argc, char *argv[])
 {
+    if (argc == 1)
+    {
+        usage(argv[0]);
+        return EXIT_USAGE;
+    }
+#ifdef _WIN32
+    (void)HeapSetInformation(nullptr, HeapEnableTerminationOnCorruption, nullptr, 0);
+#endif
 #ifdef PLATFORM_UNIX
     ensure_ca_bundle();
 #endif
@@ -188,14 +215,28 @@ int main(int argc, char *argv[])
     std::string oaep_hash = "sha256"; // default OAEP hash
     std::string mgf1_hash;            // empty = same as oaep_hash
     std::string batch_input;           // -B: JSON file path, "-" for stdin, or inline JSON
+    std::string volume, numerical_password, escrow_identifier;
+    bool hash_option = false;
     Operation op = Operation::None;
     Util::AkvCredentialSource akv_credential_source = Util::AkvCredentialSource::Imds;
 
+    bool success = false;
+    int retVal = 0;
+    try
+    {
+    auto select_operation = [&op](Operation selected) {
+        if (op != Operation::None && op != selected)
+            throw skr_error(EXIT_USAGE, "Select only one operation");
+        op = selected;
+    };
     int opt;
-    while ((opt = getopt(argc, argv, "a:n:k:c:s:uwrB:H:G:")) != -1)
+    while ((opt = getopt(argc, argv, "a:n:k:c:s:uwrtB:H:G:m:Mp:PN:v:oei:h")) != -1)
     {
         switch (opt)
         {
+        case 'h':
+            usage(argv[0]);
+            return EXIT_OK;
         case 'a':
             attestation_url.assign(optarg);
             TRACE_OUT("attestation_url: %s", attestation_url.c_str());
@@ -217,14 +258,16 @@ int main(int argc, char *argv[])
             {
                 akv_credential_source = Util::AkvCredentialSource::EnvServicePrincipal;
             }
+            else
+                throw skr_error(EXIT_USAGE, "Credential source must be imds or sp");
             TRACE_OUT("akv_credential_source: %d", static_cast<int>(akv_credential_source));
             break;
         case 'u':
-            op = Operation::UnwrapKey;
+            select_operation(Operation::UnwrapKey);
             TRACE_OUT("op: %d", static_cast<int>(op));
             break;
         case 'w':
-            op = Operation::WrapKey;
+            select_operation(Operation::WrapKey);
             TRACE_OUT("op: %d", static_cast<int>(op));
             break;
         case 's':
@@ -232,43 +275,102 @@ int main(int argc, char *argv[])
             TRACE_OUT("sym_key: %s", sym_key.c_str());
             break;
         case 'r':
-            op = Operation::ReleaseKey;
+        case 't':
+            select_operation(Operation::ReleaseKey);
             TRACE_OUT("op: %d", static_cast<int>(op));
             break;
         case 'B':
             batch_input.assign(optarg);
-            op = Operation::BatchUnwrap;
+            select_operation(Operation::BatchUnwrap);
             TRACE_OUT("op: BatchUnwrap, input: %s", batch_input.c_str());
             break;
         case 'H':
+            hash_option = true;
             oaep_hash.assign(optarg);
             TRACE_OUT("oaep_hash: %s", oaep_hash.c_str());
             break;
         case 'G':
+            hash_option = true;
             mgf1_hash.assign(optarg);
             TRACE_OUT("mgf1_hash: %s", mgf1_hash.c_str());
             break;
+        case 'm':
+            Util::set_managed_identity(optarg);
+            break;
+        case 'p':
+            Util::set_padding_algorithm(optarg);
+            break;
+#ifdef _WIN32
+        case 'M':
+            Util::set_use_mtls(true);
+            break;
+        case 'P':
+            select_operation(Operation::AddPublicProtector);
+            break;
+        case 'N':
+            numerical_password = optarg;
+            break;
+        case 'v':
+            volume = optarg;
+            break;
+        case 'o':
+            select_operation(Operation::UnlockVolume);
+            break;
+        case 'e':
+            select_operation(Operation::EscrowKey);
+            break;
+        case 'i':
+            escrow_identifier = optarg;
+            break;
+#endif
         case ':':
-            std::cerr << "Option needs a value" << std::endl;
-            return EXIT_FAILURE;
+            throw skr_error(EXIT_USAGE, "Option needs a value");
         default:
-            usage(argv[0]);
-            return EXIT_FAILURE;
+            throw skr_error(EXIT_USAGE, "Unknown option or missing option value; use -h for usage");
         }
     }
 
-    bool success = false;
-    int retVal = 0;
-    try
-    {
+        if (optind < argc)
+            throw skr_error(EXIT_USAGE, "Unexpected positional argument: " + std::string(argv[optind]));
+        if (hash_option && (Util::get_padding_algorithm() == "RSA1.5" ||
+            (op != Operation::UnwrapKey && op != Operation::BatchUnwrap)))
+            throw skr_error(EXIT_USAGE, "-H/-G apply only to RSA-OAEP unwrap operations");
+        const bool disk_metadata = op == Operation::UnlockVolume ||
+            (op == Operation::UnwrapKey && !volume.empty() && sym_key.empty());
+        if (op != Operation::None && !disk_metadata && key_enc_key_url.empty())
+            throw skr_error(EXIT_USAGE, "This operation requires -k <key-url>");
+        if (op == Operation::None && (attestation_url.empty() || !key_enc_key_url.empty()))
+            throw skr_error(EXIT_USAGE, "Select an operation, or provide -a <endpoint> for attestation only");
+        if ((op == Operation::WrapKey || op == Operation::UnwrapKey) && !disk_metadata && sym_key.empty())
+            throw skr_error(EXIT_USAGE, "Wrap/unwrap requires -s <value>");
+        if (op == Operation::AddPublicProtector && (volume.empty() || numerical_password.empty()))
+            throw skr_error(EXIT_USAGE, "Adding a protector requires -v <volume> and -N <numerical-password>");
+        if (op == Operation::UnlockVolume && volume.empty())
+            throw skr_error(EXIT_USAGE, "Unlock requires -v <volume>");
+        if (op == Operation::EscrowKey && escrow_identifier.empty())
+            throw skr_error(EXIT_USAGE, "TPM import requires -i <identifier>");
+#ifdef AZURE_LOCAL
+        if (op == Operation::AddPublicProtector || op == Operation::UnlockVolume || op == Operation::EscrowKey)
+            throw skr_error(EXIT_USAGE, "Windows disk/TPM operations are unavailable on Azure Local");
+#endif
         std::string result;
         switch (op)
         {
+        case Operation::None:
+            std::cout << Util::GetMAAToken(attestation_url, nonce) << std::endl;
+            break;
         case Operation::WrapKey:
             result = Util::WrapKey(attestation_url, nonce, sym_key, key_enc_key_url, akv_credential_source);
             std::cout << result << std::endl;
             break;
         case Operation::UnwrapKey:
+#ifdef _WIN32
+            if (disk_metadata)
+            {
+                std::cout << Util::UnwrapNumericalPassword(volume) << std::endl;
+                break;
+            }
+#endif
             result = Util::UnwrapKey(attestation_url, nonce, sym_key, key_enc_key_url, akv_credential_source,
                                     oaep_hash, mgf1_hash);
             std::cout << result << std::endl;
@@ -309,6 +411,21 @@ int main(int argc, char *argv[])
             success = Util::ReleaseKey(attestation_url, nonce, key_enc_key_url, akv_credential_source);
             retVal = success ? EXIT_SUCCESS : EXIT_FAILURE;
             break;
+#ifdef _WIN32
+        case Operation::AddPublicProtector:
+            Util::AddPublicProtectorDataVolume(attestation_url, nonce, volume, key_enc_key_url,
+                                                numerical_password, akv_credential_source);
+            std::cout << "{\"IsAddPublicProtectorSuccess\":true}" << std::endl;
+            break;
+        case Operation::UnlockVolume:
+            Util::UnlockDataVolume(volume);
+            std::cout << "{\"IsUnlockVolumeSuccess\":true}" << std::endl;
+            break;
+        case Operation::EscrowKey:
+            Util::EscrowKey(attestation_url, nonce, key_enc_key_url, escrow_identifier, akv_credential_source);
+            std::cout << "{\"IsEscrowKeySuccess\":true}" << std::endl;
+            break;
+#endif
         default:
             usage(argv[0]);
             retVal = EXIT_FAILURE;
