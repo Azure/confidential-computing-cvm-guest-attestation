@@ -8,6 +8,13 @@ The code in this directory demonstrates how to get an asymmetric encryption key 
 
 ## Build Instructions for Linux
 
+The repository's CodeQL workflow uses Ubuntu 22.04 and explicit CMake builds
+for this sample, the attestation sample, and Azure Protected VM Secrets.
+Dependencies are installed before CodeQL initialization; application builds run
+after initialization so CodeQL can trace compilation. Automatic build discovery
+is not used because the repository contains multiple independent build roots.
+This job analyzes Linux code paths; Windows-only code requires a Windows analysis job.
+
 Create a Linux Confidential or Trusted Launch virtual machine in Azure, tested on Ubuntu 22.04, 24.04, and 26.04 with openssl 3.0.x package.
 
 Use the below command to install the `build-essential` package. This package will install everything required for compiling our sample application written in C++.
