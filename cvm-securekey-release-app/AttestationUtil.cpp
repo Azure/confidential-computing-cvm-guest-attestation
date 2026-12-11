@@ -27,7 +27,11 @@
 #include <boost/algorithm/string.hpp>
 #include <curl/curl.h>
 #include <nlohmann/json.hpp>
+#ifdef SKR_GUEST_ATTESTATION_C_API
+#include <GuestAttestationApi.h>
+#else
 #include <AttestationClient.h>
+#endif
 #include "AttestationUtil.h"
 #include "Logger.h"
 #include "Constants.h"
@@ -41,11 +45,156 @@
 #include <sys/stat.h>
 #endif
 
+#ifndef SKR_GUEST_ATTESTATION_C_API
 using namespace attest;
+#endif
 using json = nlohmann::json;
 
 bool Util::isTraceOn = false;
 int Util::traceLevel = 1;
+std::string Util::managedIdentity;
+bool Util::useMtls = false;
+std::string Util::paddingAlgorithm = "RSA-OAEP";
+
+namespace
+{
+class GuestSession
+{
+#ifdef SKR_GUEST_ATTESTATION_C_API
+    Logger logger{Util::get_trace()};
+    AttestationLogInfo logInfo = logger.GetLogInfo();
+#else
+    AttestationClient *client = nullptr;
+#endif
+
+    void release(void *buffer)
+    {
+#ifdef SKR_GUEST_ATTESTATION_C_API
+        ::Free(buffer);
+#else
+        client->Free(buffer);
+#endif
+    }
+
+public:
+    GuestSession()
+    {
+#ifdef SKR_GUEST_ATTESTATION_C_API
+        const long result = InitAttestationLib(&logInfo);
+        if (result != 0)
+            throw skr_error(EXIT_ATTEST_FAIL, "InitAttestationLib failed: " + std::to_string(result));
+#else
+        // Initialize takes ownership of the logger, including on failure.
+        if (!Initialize(new Logger(Util::get_trace()), &client))
+        {
+            Uninitialize();
+            throw skr_error(EXIT_ATTEST_FAIL, "Failed to initialize the attestation client");
+        }
+#endif
+    }
+
+    GuestSession(const GuestSession &) = delete;
+    GuestSession &operator=(const GuestSession &) = delete;
+    ~GuestSession()
+    {
+#ifdef SKR_GUEST_ATTESTATION_C_API
+        UninitAttestationLib();
+#else
+        Uninitialize();
+#endif
+    }
+
+    std::string attest(const std::string &endpoint, const std::string &payload)
+    {
+        auto deleter = [this](void *p) { if (p) release(p); };
+#ifdef SKR_GUEST_ATTESTATION_C_API
+        char *jwt = nullptr;
+        char *details = nullptr;
+        const long result = ::Attest(endpoint.c_str(), nullptr, payload.c_str(), &jwt, &details);
+        std::unique_ptr<void, decltype(deleter)> token(jwt, deleter), info(details, deleter);
+        if (result != 0)
+            throw skr_error(EXIT_ATTEST_FAIL, "MAA attestation failed: " + std::to_string(result));
+#else
+        attest::ClientParameters params{};
+        params.attestation_endpoint_url = reinterpret_cast<PBYTE>(const_cast<char *>(endpoint.c_str()));
+        params.client_payload = reinterpret_cast<PBYTE>(const_cast<char *>(payload.c_str()));
+        params.version = CLIENT_PARAMS_VERSION;
+        PBYTE jwt = nullptr;
+        const auto result = client->Attest(params, &jwt);
+        std::unique_ptr<void, decltype(deleter)> token(jwt, deleter);
+        if (result.code_ != attest::AttestationResult::ErrorCode::SUCCESS)
+            throw skr_error(EXIT_ATTEST_FAIL, "MAA attestation failed: " + result.description_);
+#endif
+        if (!jwt)
+            throw skr_error(EXIT_ATTEST_FAIL, "Attestation returned a null JWT");
+        return std::string(reinterpret_cast<const char *>(jwt));
+    }
+
+    std::vector<BYTE> decrypt(const BYTE *data, uint32_t size)
+    {
+        BYTE *output = nullptr;
+        uint32_t outputSize = 0;
+#ifdef SKR_GUEST_ATTESTATION_C_API
+        const long result = ::Decrypt(ENCRYPTION_TYPE_NONE, data, size, nullptr, 0,
+                                      &output, &outputSize, RSA_SCHEME_OAEP, RSA_HASH_SHA256);
+#else
+        const auto result = client->Decrypt(attest::EncryptionType::NONE, data, size, nullptr, 0,
+                                            &output, &outputSize,
+                                            attest::RsaScheme::RsaOaep, attest::RsaHashAlg::RsaSha256);
+#endif
+        auto deleter = [this, outputSize](BYTE *p) {
+            if (p) { OPENSSL_cleanse(p, outputSize); release(p); }
+        };
+        std::unique_ptr<BYTE, decltype(deleter)> buffer(output, deleter);
+#ifdef SKR_GUEST_ATTESTATION_C_API
+        if (result != 0)
+            throw skr_error(EXIT_CRYPTO_FAIL, "TPM decrypt failed: " + std::to_string(result));
+#else
+        if (result.code_ != attest::AttestationResult::ErrorCode::SUCCESS)
+            throw skr_error(EXIT_CRYPTO_FAIL, "TPM decrypt failed: " + result.description_);
+#endif
+        if (!output || outputSize != 32)
+            throw skr_error(EXIT_CRYPTO_FAIL, "TPM decrypt did not return a 256-bit AES transfer key");
+        return {output, output + outputSize};
+    }
+};
+}
+
+void Util::set_managed_identity(const std::string &identity)
+{
+    if (!identity.empty() && identity.front() != '/' &&
+        identity.compare(0, 10, "client_id=") != 0 &&
+        identity.compare(0, 10, "object_id=") != 0)
+        throw skr_error(EXIT_USAGE, "Identity must be an ARM resource ID, client_id=<GUID>, or object_id=<GUID>");
+    if (identity == "client_id=" || identity == "object_id=")
+        throw skr_error(EXIT_USAGE, "Managed identity selector cannot be empty");
+    managedIdentity = identity;
+}
+
+std::string Util::get_managed_identity()
+{
+    if (!managedIdentity.empty())
+        return managedIdentity;
+    for (const auto &entry : {std::make_pair("IMDS_CLIENT_ID", "client_id="),
+                              std::make_pair("IMDS_OBJECT_ID", "object_id="),
+                              std::make_pair("IMDS_MSI_RES_ID", "")})
+    {
+        const char *value = std::getenv(entry.first);
+        if (value && *value)
+            return std::string(entry.second) + value;
+    }
+    return {};
+}
+
+void Util::set_padding_algorithm(const std::string &algorithm)
+{
+    if (boost::iequals(algorithm, "RSA-OAEP"))
+        paddingAlgorithm = "RSA-OAEP";
+    else if (boost::iequals(algorithm, "RSA1.5"))
+        paddingAlgorithm = "RSA1.5";
+    else
+        throw skr_error(EXIT_USAGE, "Padding algorithm must be RSA-OAEP or RSA1.5");
+}
 
 /// \copydoc Util::base64_to_binary()
 std::vector<BYTE> Util::base64_to_binary(const std::string &base64_data)
@@ -190,27 +339,16 @@ static inline std::string GetImdsTokenUrl(std::string url)
     oss << "?api-version=" << Constants::IMDS_API_VERSION;
     oss << "&resource=" << Util::url_encode(url);
 
-    // Managed id is optional if there is only 1 client id registered for the VM.
-    auto client_id = std::getenv("IMDS_CLIENT_ID");
-    if (client_id != nullptr && strlen(client_id) > 0)
+    const std::string identity = Util::get_managed_identity();
+    if (!identity.empty())
     {
-        oss << "&client_id=" << client_id;
-    }
-    else
-    {
-        auto object_id = std::getenv("IMDS_OBJECT_ID");
-        if (object_id != nullptr && strlen(object_id) > 0)
-        {
-            oss << "&object_id=" << object_id;
-        }
+        if (identity.front() == '/')
+            oss << "&msi_res_id=" << Util::url_encode(identity);
         else
         {
-            // If client id is not provided, msi_res_id (ARM resource id) could be provided.
-            auto msi_res_id = std::getenv("IMDS_MSI_RES_ID");
-            if (msi_res_id != nullptr && strlen(msi_res_id) > 0)
-            {
-                oss << "&msi_res_id=" << Util::url_encode(msi_res_id);
-            }
+            const auto equals = identity.find('=');
+            oss << "&" << identity.substr(0, equals + 1)
+                << Util::url_encode(identity.substr(equals + 1));
         }
     }
 
@@ -221,29 +359,21 @@ static inline std::string GetImdsTokenUrl(std::string url)
 // Define a utility method to determine the resource URL based on KEKUrl
 std::string getResourceUrl(const std::string &KEKUrl, bool isIMDS = true)
 {
-    // Constants for suffixes and corresponding resource URLs
-    const std::string AKV_URL_SUFFIX = Constants::AKV_URL_SUFFIX;
-    const std::string MHSM_URL_SUFFIX = Constants::MHSM_URL_SUFFIX;
-    const std::string AKV_RESOURCE_URL = Constants::AKV_RESOURCE_URL;
-    const std::string MHSM_RESOURCE_URL = Constants::MHSM_RESOURCE_URL;
-
-    // Check if AKV suffix is present in KEKUrl
-    if (KEKUrl.find(AKV_URL_SUFFIX) != std::string::npos)
+    if (KEKUrl.compare(0, 8, "https://") != 0)
+        throw skr_error(EXIT_USAGE, "Key URL must use HTTPS");
+    std::string host = KEKUrl.substr(8, KEKUrl.find_first_of("/?#", 8) - 8);
+    boost::to_lower(host);
+    for (const auto &suffixes : {Constants::AKV_URL_SUFFIXES, Constants::MHSM_URL_SUFFIXES})
     {
-        TRACE_OUT("AKV resource suffix found in KEKUrl");
-        return isIMDS ? AKV_RESOURCE_URL : AKV_RESOURCE_URL + "/.default";
+        for (const auto &suffix : suffixes)
+        {
+            const std::string domain = "." + suffix;
+            if (host.size() > domain.size() && boost::ends_with(host, domain) &&
+                host.find_first_of("@:") == std::string::npos)
+                return "https://" + suffix + (isIMDS ? "" : "/.default");
+        }
     }
-    // If AKV suffix is not found, check if MHSM suffix is present
-    else if (KEKUrl.find(MHSM_URL_SUFFIX) != std::string::npos)
-    {
-        TRACE_OUT("MHSM resource suffix found in KEKUrl");
-        return isIMDS ? MHSM_RESOURCE_URL : MHSM_RESOURCE_URL + "/.default";
-    }
-    // If neither AKV nor MHSM suffix is found, throw an error
-    else
-    {
-        THROW_SKR_ERROR(EXIT_USAGE, std::string("Invalid resource suffix found in KEKUrl: " + KEKUrl))
-    }
+    throw skr_error(EXIT_USAGE, "Invalid Key Vault or managed HSM hostname");
 }
 
 /// \copydoc Util::GetIMDSToken()
@@ -364,8 +494,12 @@ std::string Util::GetAADToken(const std::string &KEKUrl)
     }
 
     std::string resourceUrl = getResourceUrl(KEKUrl, false);
-    std::string tokenUrl = "https://login.microsoftonline.com/" + std::string(tenantId) + "/oauth2/v2.0/token";
-    std::string postData = "client_id=" + std::string(clientId) + "&client_secret=" + std::string(clientSecret) + "&grant_type=client_credentials&scope= " + resourceUrl;
+    const std::string authority = resourceUrl.find(".azure.cn") != std::string::npos
+        ? "https://login.chinacloudapi.cn/" : resourceUrl.find(".usgovcloudapi.net") != std::string::npos
+        ? "https://login.microsoftonline.us/" : "https://login.microsoftonline.com/";
+    std::string tokenUrl = authority + url_encode(tenantId) + "/oauth2/v2.0/token";
+    std::string postData = "client_id=" + url_encode(clientId) + "&client_secret=" + url_encode(clientSecret) +
+        "&grant_type=client_credentials&scope=" + url_encode(resourceUrl);
 
     CURL *curl = curl_easy_init();
     if (!curl)
@@ -444,45 +578,18 @@ std::string Util::GetMAAToken(const std::string &attestation_url, const std::str
         nonce_token.assign(Constants::NONCE);
     }
 
-    AttestationClient *attestation_client = nullptr;
-    AttestationLogger *log_handle = new Logger(Util::get_trace());
-
-    // Initialize attestation client
-    if (!Initialize(log_handle, &attestation_client))
-    {
-        Uninitialize();
-        throw skr_error(EXIT_ATTEST_FAIL, "Failed to create attestation client object");
-    }
-
-    // parameters for the Attest call
-    attest::ClientParameters params = {};
-    params.attestation_endpoint_url = (PBYTE)attest_server_url.c_str();
-    std::string client_payload_str = "{\"nonce\": \"" + nonce_token + "\"}"; // nonce is optional
-    params.client_payload = (PBYTE)client_payload_str.c_str();
-    params.version = CLIENT_PARAMS_VERSION;
-    PBYTE jwt = nullptr;
-    attest::AttestationResult result;
-
+    const std::string client_payload_str = json{{"nonce", nonce_token}}.dump();
     bool is_cvm = false;
     std::string jwt_str;
-    if ((result = attestation_client->Attest(params, &jwt)).code_ != attest::AttestationResult::ErrorCode::SUCCESS)
     {
-        std::string errDesc = result.description_.empty() ? "(no description)" : result.description_;
-        fprintf(stderr, "MAA attestation failed: error code %d, description: %s\n",
-                static_cast<int>(result.code_), errDesc.c_str());
-        Uninitialize();
-        throw skr_error(EXIT_ATTEST_FAIL, "MAA attestation failed: " + errDesc);
+        GuestSession session;
+        jwt_str = session.attest(attest_server_url, client_payload_str);
     }
-
-    // Attestation succeeded
-    jwt_str = std::string(reinterpret_cast<char *>(jwt));
     std::vector<std::string> tokens;
     boost::split(tokens, jwt_str, [](char c)
                  { return c == '.'; });
     if (tokens.size() < 3)
     {
-        attestation_client->Free(jwt);
-        Uninitialize();
         throw skr_error(EXIT_ATTEST_FAIL, "MAA returned invalid JWT token (fewer than 3 parts)");
     }
 
@@ -502,9 +609,6 @@ std::string Util::GetMAAToken(const std::string &attestation_url, const std::str
     {
         TRACE_OUT("TEE isolation claims not found in token (non-CVM or different token schema)");
     }
-
-    attestation_client->Free(jwt);
-    Uninitialize();
 
     TRACE_OUT("MAA attestation succeeded, is_cvm=%d, token length=%zu", is_cvm, jwt_str.length());
 
@@ -684,6 +788,14 @@ static std::string GetKeyVaultResponseWinHttp(const std::string &requestUri,
             std::ostringstream oss;
             oss << "WinHttpOpenRequest failed with error: " << GetLastError();
             TRACE_ERROR_EXIT(oss.str().c_str())
+        }
+
+        if (Util::get_use_mtls() &&
+            !WinHttpSetOption(hRequest, WINHTTP_OPTION_CLIENT_CERT_CONTEXT,
+                              WINHTTP_NO_CLIENT_CERT_CONTEXT, 0))
+        {
+            throw skr_error(EXIT_NETWORK_FAIL, "Failed to configure optional client-certificate handling: " +
+                            std::to_string(GetLastError()));
         }
 
         // Add headers individually to avoid issues with very long bearer tokens
@@ -978,13 +1090,8 @@ std::string Util::GetKeyVaultResponse(const std::string &requestUri,
     // RSA_AES_KEY_WRAP_256 uses RSA-OAEP with SHA-256 for the transfer key,
     // upgrading from CKM_RSA_AES_KEY_WRAP which used SHA-1.
     // See: https://learn.microsoft.com/en-us/rest/api/keyvault/keys/release/release
-    std::ostringstream requestBody;
-    requestBody << "{";
-    requestBody << "\"nonce\": \"" + nonce_token + "\",";
-    requestBody << "\"target\": \"" << attestation_token << "\",";
-    requestBody << "\"enc\": \"RSA_AES_KEY_WRAP_256\"";
-    requestBody << "}";
-    std::string requestBodyStr(requestBody.str());
+    const std::string requestBodyStr = json{{"nonce", nonce_token},
+        {"target", attestation_token}, {"enc", "RSA_AES_KEY_WRAP_256"}}.dump();
     TRACE_OUT("SKR wrapping algorithm: RSA_AES_KEY_WRAP_256 (RSA-OAEP-SHA256)");
 
     TRACE_OUT("SKR request URI: %s", requestUri.c_str());
@@ -1026,7 +1133,12 @@ bool Util::doSKR(const std::string &attestation_url,
 #ifndef AZURE_LOCAL
         // Get Akv access token either using IMDS or Service Principal
         std::string access_token;
-        if (akv_credential_source == Util::AkvCredentialSource::EnvServicePrincipal)
+        const char *providedToken = std::getenv("SKR_AUTH_TOKEN");
+        if (providedToken && *providedToken)
+        {
+            access_token = providedToken;
+        }
+        else if (akv_credential_source == Util::AkvCredentialSource::EnvServicePrincipal)
         {
             access_token = std::move(Util::GetAADToken(KEKUrl));
         }
@@ -1105,67 +1217,35 @@ bool Util::doSKR(const std::string &attestation_url,
         TRACE_OUT("Encrypted bytes length: %ld", cipherText.size());
         TRACE_OUT("Encrypted bytes: %s", Util::reduct_log(Util::binary_to_base64url(cipherText)).c_str());
 
-        AttestationClient *attestation_client = nullptr;
-        AttestationLogger *log_handle = new Logger(Util::get_trace());
-
-        // Initialize attestation client
-        if (!Initialize(log_handle, &attestation_client))
-        {
-            Uninitialize();
-            // Note: do NOT delete log_handle — Initialize() wraps it in a
-            // shared_ptr that takes ownership (see AttestationClient.cpp).
-            throw skr_error(EXIT_SKR_FAIL, "Failed to create attestation client object for TPM decrypt");
-        }
-
-        attest::AttestationResult result;
         int RSASize = 2048;
         int ModulusSize = RSASize / 8;
-        uint8_t *decryptedAESBytes = nullptr;
-        uint32_t decryptedBytesSize = 0;
+        if (cipherText.size() <= static_cast<size_t>(ModulusSize) ||
+            cipherText.size() - ModulusSize > 8192)
+            throw skr_error(EXIT_CRYPTO_FAIL, "Invalid SKR ciphertext length");
+        GuestSession session;
         TRACE_OUT("TPM decrypt: RSA-OAEP with SHA-256 (matching RSA_AES_KEY_WRAP_256)");
-        result = attestation_client->Decrypt(attest::EncryptionType::NONE,
-                                             cipherText.data(),
-                                             ModulusSize,
-                                             NULL,
-                                             0,
-                                             &decryptedAESBytes,
-                                             &decryptedBytesSize,
-                                             attest::RsaScheme::RsaOaep,   // RSA-OAEP wrapping
-                                             attest::RsaHashAlg::RsaSha256 // SHA-256 to match RSA_AES_KEY_WRAP_256
-        );
-        if (result.code_ != attest::AttestationResult::ErrorCode::SUCCESS)
-        {
-            std::ostringstream oss;
-            oss << "Failed to decrypt AES key: error code " << static_cast<int>(result.code_)
-                << ", TPM error code=" << result.tpm_error_code_
-                << ", Desc=" << result.description_;
-            fprintf(stderr, "%s\n", oss.str().c_str());
-            Uninitialize();
-            throw skr_error(EXIT_CRYPTO_FAIL, oss.str());
-        }
-        {
-            std::vector<BYTE> decryptedAESBytesVec(decryptedAESBytes, decryptedAESBytes + decryptedBytesSize);
-            TRACE_OUT("Decrypted Transfer key: %s", Util::reduct_log(Util::binary_to_base64url(decryptedAESBytesVec)).c_str());
-        }
+        auto transferKey = session.decrypt(cipherText.data(), ModulusSize);
+        auto clearTransferKey = [&transferKey](void *) {
+            OPENSSL_cleanse(transferKey.data(), transferKey.size());
+        };
+        std::unique_ptr<void, decltype(clearTransferKey)> transferGuard(transferKey.data(), clearTransferKey);
 
         // The remaining bytes are the encrypted CMK bytes with the decrypted AES key.
         // use openssl AES to decrypt the CMK bytes.
-        BYTE private_key[8192];
+        BYTE private_key[8192]{};
+        auto clearPrivateKey = [&private_key](void *) {
+            OPENSSL_cleanse(private_key, sizeof(private_key));
+        };
+        std::unique_ptr<void, decltype(clearPrivateKey)> privateGuard(private_key, clearPrivateKey);
         int private_key_len = 0;
-        private_key_len = decrypt_aes_key_unwrap(decryptedAESBytes,
+        private_key_len = decrypt_aes_key_unwrap(transferKey.data(),
                                                  cipherText.data() + ModulusSize,
                                                  (int)(cipherText.size() - ModulusSize),
                                                  private_key);
 
-        // Securely zero and free the decrypted AES transfer key
-        OPENSSL_cleanse(decryptedAESBytes, decryptedBytesSize);
-        free(decryptedAESBytes);
-        decryptedAESBytes = nullptr;
-
         if (private_key_len == 0)
         {
             OPENSSL_cleanse(private_key, sizeof(private_key));
-            Uninitialize();
             throw skr_error(EXIT_CRYPTO_FAIL, "Failed to decrypt the CMK (AES key unwrap returned 0 bytes)");
         }
 
@@ -1176,7 +1256,6 @@ bool Util::doSKR(const std::string &attestation_url,
         if (!bio_key)
         {
             OPENSSL_cleanse(private_key, sizeof(private_key));
-            Uninitialize();
             throw skr_error(EXIT_CRYPTO_FAIL, "Error creating memory BIO for private key");
         }
 
@@ -1196,7 +1275,6 @@ bool Util::doSKR(const std::string &attestation_url,
                 oss << buf << "; ";
             }
             OPENSSL_cleanse(private_key, sizeof(private_key));
-            Uninitialize();
             throw skr_error(EXIT_CRYPTO_FAIL, oss.str());
         }
 
@@ -1204,11 +1282,6 @@ bool Util::doSKR(const std::string &attestation_url,
 
         // Securely zero the private key material on the stack
         OPENSSL_cleanse(private_key, sizeof(private_key));
-
-        // Cleanup attestation client resources
-        Uninitialize();
-        // Note: do NOT delete log_handle — Initialize() wraps it in a
-        // shared_ptr that takes ownership (see AttestationClient.cpp).
 
         TRACE_OUT("Exiting Util::doSKR()");
         return true;
@@ -1259,6 +1332,15 @@ static const EVP_MD *get_evp_md_by_name(const std::string &name)
                              ". Supported: sha256, sha384, sha512");
 }
 
+static void configure_rsa_padding(EVP_PKEY_CTX *ctx, const EVP_MD *oaep, const EVP_MD *mgf1)
+{
+    const bool legacy = Util::get_padding_algorithm() == "RSA1.5";
+    if (EVP_PKEY_CTX_set_rsa_padding(ctx, legacy ? RSA_PKCS1_PADDING : RSA_PKCS1_OAEP_PADDING) <= 0 ||
+        (!legacy && (EVP_PKEY_CTX_set_rsa_oaep_md(ctx, oaep) <= 0 ||
+                     EVP_PKEY_CTX_set_rsa_mgf1_md(ctx, mgf1 ? mgf1 : oaep) <= 0)))
+        handleErrors();
+}
+
 int rsa_encrypt(EVP_PKEY *pkey, const PBYTE msg, size_t msglen, PBYTE *enc, size_t *enclen)
 {
     TRACE_OUT("Entering rsa_encrypt()");
@@ -1276,13 +1358,7 @@ int rsa_encrypt(EVP_PKEY *pkey, const PBYTE msg, size_t msglen, PBYTE *enc, size
     if (EVP_PKEY_encrypt_init(ctx) <= 0)
         handleErrors();
 
-    // Set the RSA padding mode to PKCS #1 OAEP
-    if (EVP_PKEY_CTX_set_rsa_padding(ctx, RSA_PKCS1_OAEP_PADDING) <= 0)
-        handleErrors();
-
-    // Set RSA signature scheme to SHA256
-    if (EVP_PKEY_CTX_set_rsa_oaep_md(ctx, EVP_sha256()) <= 0)
-        handleErrors();
+    configure_rsa_padding(ctx, EVP_sha256(), EVP_sha256());
 
     // Determine the buffer length for the encrypted data
     if (EVP_PKEY_encrypt(ctx, NULL, &outlen, msg, msglen) <= 0)
@@ -1346,17 +1422,7 @@ int rsa_decrypt(EVP_PKEY *pkey, const PBYTE msg, size_t msglen, PBYTE *dec, size
     if (EVP_PKEY_decrypt_init(ctx) <= 0)
         handleErrors();
 
-    // Set the RSA padding mode to PKCS #1 OAEP
-    if (EVP_PKEY_CTX_set_rsa_padding(ctx, RSA_PKCS1_OAEP_PADDING) <= 0)
-        handleErrors();
-
-    // Set OAEP hash algorithm
-    if (EVP_PKEY_CTX_set_rsa_oaep_md(ctx, oaep_md) <= 0)
-        handleErrors();
-
-    // Set MGF1 hash algorithm (explicit to avoid platform-dependent defaults)
-    if (EVP_PKEY_CTX_set_rsa_mgf1_md(ctx, mgf1_md) <= 0)
-        handleErrors();
+    configure_rsa_padding(ctx, oaep_md, mgf1_md);
 
     // Determine the buffer length for the encrypted data
     if (EVP_PKEY_decrypt(ctx, NULL, &outlen, msg, msglen) <= 0)
@@ -1405,12 +1471,7 @@ static void rsa_decrypt_safe(EVP_PKEY *pkey, const PBYTE msg, size_t msglen,
     {
         if (EVP_PKEY_decrypt_init(ctx) <= 0)
             throw std::runtime_error("EVP_PKEY_decrypt_init failed");
-        if (EVP_PKEY_CTX_set_rsa_padding(ctx, RSA_PKCS1_OAEP_PADDING) <= 0)
-            throw std::runtime_error("set_rsa_padding failed");
-        if (EVP_PKEY_CTX_set_rsa_oaep_md(ctx, oaep_md) <= 0)
-            throw std::runtime_error("set_rsa_oaep_md failed");
-        if (EVP_PKEY_CTX_set_rsa_mgf1_md(ctx, mgf1_md) <= 0)
-            throw std::runtime_error("set_rsa_mgf1_md failed");
+        configure_rsa_padding(ctx, oaep_md, mgf1_md);
 
         size_t outlen = 0;
         if (EVP_PKEY_decrypt(ctx, NULL, &outlen, msg, msglen) <= 0)

@@ -13,8 +13,11 @@ endif()
 
 # Use dynamic CRT (/MD) on Windows — required by security policy for DLL servicing
 if(WIN32)
+    if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+        message(FATAL_ERROR "Windows SKR disk/TPM support requires a 64-bit build")
+    endif()
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
-    # Security hardening (match internal repo)
+    # Security hardening
     # Note: add /Qspectre when Spectre-mitigated libs are installed via VS Installer
     add_compile_options(/guard:cf /sdl)
     add_link_options(/guard:cf)
@@ -27,6 +30,12 @@ add_executable(${CMAKE_PROJECT_TARGET}
     Logger.cpp
     Main.cpp
 )
+
+if(WIN32)
+    target_sources(${CMAKE_PROJECT_TARGET} PRIVATE FveApiLib.cpp)
+    target_compile_definitions(${CMAKE_PROJECT_TARGET} PRIVATE NOMINMAX)
+    target_link_libraries(${CMAKE_PROJECT_TARGET} ncrypt)
+endif()
 
 # ===========================================================================
 # Platform-specific dependencies
@@ -128,6 +137,13 @@ if(UNIX)
         target_link_libraries(${CMAKE_PROJECT_TARGET} edge-cc-base-attestation-sdk)
     endif()
 
+    find_path(ATTESTATION_C_API_INCLUDE_DIR GuestAttestationApi.h
+        HINTS "${ATTESTATION_INCLUDE_DIR}" PATHS /usr/include/azguestattestation1)
+    if(ATTESTATION_C_API_INCLUDE_DIR)
+        target_include_directories(${CMAKE_PROJECT_TARGET} PRIVATE "${ATTESTATION_C_API_INCLUDE_DIR}")
+        target_compile_definitions(${CMAKE_PROJECT_TARGET} PRIVATE SKR_GUEST_ATTESTATION_C_API)
+    endif()
+
 elseif(WIN32)
     # ===================================================================
     # vcpkg (Windows only) — manifest mode via find_package()
@@ -141,19 +157,23 @@ elseif(WIN32)
     find_package(nlohmann_json CONFIG REQUIRED)
     find_package(ZLIB REQUIRED)
     # --- Guest Attestation (NuGet: Microsoft.Azure.Security.GuestAttestation) ---
-    set(ATTESTATION_NUGET_DIR "${CMAKE_CURRENT_SOURCE_DIR}/packages/Microsoft.Azure.Security.GuestAttestation.1.1.0/build/native"
+    set(ATTESTATION_NUGET_DIR "${CMAKE_CURRENT_SOURCE_DIR}/packages/Microsoft.Azure.Security.GuestAttestation.1.1.4/build/native"
         CACHE PATH "GuestAttestation NuGet package root")
-    if(EXISTS "${ATTESTATION_NUGET_DIR}/include/AttestationClient.h")
+    if(EXISTS "${ATTESTATION_NUGET_DIR}/include/GuestAttestationApi.h")
+        target_compile_definitions(${CMAKE_PROJECT_TARGET} PRIVATE SKR_GUEST_ATTESTATION_C_API)
+    elseif(NOT EXISTS "${ATTESTATION_NUGET_DIR}/include/AttestationClient.h")
+        message(FATAL_ERROR "GuestAttestation headers not found. Run:\n"
+                            "  nuget install Microsoft.Azure.Security.GuestAttestation "
+                            "-Version 1.1.4 -OutputDirectory ${CMAKE_CURRENT_SOURCE_DIR}/packages")
+    endif()
+
+    if(EXISTS "${ATTESTATION_NUGET_DIR}/include")
         target_include_directories(${CMAKE_PROJECT_TARGET} PRIVATE
             "${ATTESTATION_NUGET_DIR}/include"
         )
         target_link_directories(${CMAKE_PROJECT_TARGET} PRIVATE
             "${ATTESTATION_NUGET_DIR}/lib/x64"
         )
-    else()
-        message(WARNING "GuestAttestation NuGet package not found. Run:\n"
-                        "  nuget install Microsoft.Azure.Security.GuestAttestation "
-                        "-Version 1.1.0 -OutputDirectory ${CMAKE_CURRENT_SOURCE_DIR}/packages")
     endif()
 
     target_link_libraries(${CMAKE_PROJECT_TARGET}
@@ -194,6 +214,7 @@ elseif(WIN32)
     # --- Post-build: copy MSVC runtime DLLs (vcruntime140*.dll, msvcp140.dll) ---
     # Required because we link against the dynamic CRT (/MD).
     # Only vcruntime and msvcp140 are needed; skip concrt140, msvcp140_* variants.
+    set(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS_SKIP TRUE)
     include(InstallRequiredSystemLibraries)
     foreach(RTL ${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS})
         get_filename_component(RTL_NAME "${RTL}" NAME)
@@ -204,4 +225,68 @@ elseif(WIN32)
                 COMMENT "Copying MSVC runtime: ${RTL_NAME}")
         endif()
     endforeach()
+endif()
+
+include(CTest)
+if(BUILD_TESTING)
+    find_package(GTest QUIET)
+    if(NOT GTest_FOUND)
+        include(FetchContent)
+        if(POLICY CMP0135)
+            cmake_policy(SET CMP0135 NEW)
+        endif()
+        FetchContent_Declare(googletest
+            URL https://github.com/google/googletest/archive/03597a01ee50ed33e9dfd640b249b4be3799d395.zip)
+        set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+        set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+        set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
+        FetchContent_MakeAvailable(googletest)
+    endif()
+    if(TARGET GTest::gtest_main)
+        set(SKR_GTEST_MAIN GTest::gtest_main)
+    else()
+        set(SKR_GTEST_MAIN GTest::Main)
+    endif()
+    include(GoogleTest)
+    add_executable(SkrTests tests/SkrTests.cpp AttestationUtil.cpp Logger.cpp)
+    add_dependencies(SkrTests ${CMAKE_PROJECT_TARGET})
+    target_include_directories(SkrTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
+        $<TARGET_PROPERTY:${CMAKE_PROJECT_TARGET},INCLUDE_DIRECTORIES>)
+    target_compile_definitions(SkrTests PRIVATE
+        $<TARGET_PROPERTY:${CMAKE_PROJECT_TARGET},COMPILE_DEFINITIONS>)
+    target_link_directories(SkrTests PRIVATE
+        $<TARGET_PROPERTY:${CMAKE_PROJECT_TARGET},LINK_DIRECTORIES>)
+    target_link_libraries(SkrTests PRIVATE
+        $<TARGET_PROPERTY:${CMAKE_PROJECT_TARGET},LINK_LIBRARIES>
+        ${SKR_GTEST_MAIN})
+    gtest_discover_tests(SkrTests
+        WORKING_DIRECTORY "$<TARGET_FILE_DIR:${CMAKE_PROJECT_TARGET}>"
+        PROPERTIES LABELS "unit")
+    add_test(NAME SkrCli COMMAND ${CMAKE_COMMAND}
+        "-DSKR_EXECUTABLE=$<TARGET_FILE:${CMAKE_PROJECT_TARGET}>"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/CliTests.cmake")
+endif()
+
+if(WIN32)
+    set(SKR_INSTALL_DESTINATION "tools/win-x64/AzureAttestSKRBinaries")
+else()
+    set(SKR_INSTALL_DESTINATION ".")
+endif()
+install(TARGETS ${CMAKE_PROJECT_TARGET} RUNTIME DESTINATION "${SKR_INSTALL_DESTINATION}")
+if(WIN32)
+    install(CODE "
+        file(GLOB _skr_runtime_dlls \"$<TARGET_FILE_DIR:${CMAKE_PROJECT_TARGET}>/*.dll\")
+        if(_skr_runtime_dlls)
+            file(INSTALL DESTINATION \"\${CMAKE_INSTALL_PREFIX}/${SKR_INSTALL_DESTINATION}\"
+                TYPE FILE FILES \${_skr_runtime_dlls})
+        endif()
+    ")
+    set(CPACK_GENERATOR ZIP)
+    set(CPACK_PACKAGE_NAME AzureAttestSKR)
+    set(CPACK_PACKAGE_VERSION 1.0.0)
+    set(CPACK_PACKAGE_VENDOR Microsoft)
+    set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Azure confidential VM attestation and secure key release")
+    set(CPACK_NUGET_PACKAGE_AUTHORS Microsoft)
+    set(CPACK_NUGET_PACKAGE_LICENSE_EXPRESSION MIT)
+    include(CPack)
 endif()

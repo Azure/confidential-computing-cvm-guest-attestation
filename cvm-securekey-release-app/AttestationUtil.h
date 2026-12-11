@@ -12,9 +12,11 @@
 #include <stdarg.h>
 
 #ifdef _MSC_VER
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h> // for HRESULT
 #include <bcrypt.h>
-// #include <fveapi.h>
 #else
 typedef int HRESULT;
 #define FAILED(hr) (((HRESULT)(hr)) < 0)
@@ -98,8 +100,18 @@ private:
     static bool isTraceOn;
     static int traceLevel; // 1: enable Util::reduct_log, 2: do nothing.
     static size_t lengthMask;
+    static std::string managedIdentity;
+    static bool useMtls;
+    static std::string paddingAlgorithm;
 
 public:
+    static void set_managed_identity(const std::string &identity);
+    static std::string get_managed_identity();
+    static void set_use_mtls(bool enabled) { useMtls = enabled; }
+    static bool get_use_mtls() { return useMtls; }
+    static void set_padding_algorithm(const std::string &algorithm);
+    static const std::string &get_padding_algorithm() { return paddingAlgorithm; }
+
     static void set_trace(bool traceOn)
     {
         isTraceOn = traceOn;
@@ -364,4 +376,19 @@ public:
                            const std::string &key_enc_key,
                            const Util::AkvCredentialSource &akv_credential_source);
 
+#ifdef _WIN32
+    static void AddPublicProtectorDataVolume(const std::string &attestation_url,
+                                             const std::string &nonce,
+                                             const std::string &volume,
+                                             const std::string &key_url,
+                                             const std::string &numerical_password,
+                                             const AkvCredentialSource &credential_source);
+    static void UnlockDataVolume(const std::string &volume);
+    static std::string UnwrapNumericalPassword(const std::string &volume);
+    static void EscrowKey(const std::string &attestation_url,
+                          const std::string &nonce,
+                          const std::string &key_url,
+                          const std::string &identifier,
+                          const AkvCredentialSource &credential_source);
+#endif
 };
